@@ -1,37 +1,33 @@
 # What Happens When You Send a Prompt to an LLM?
 
-Large language models can seem almost magical when you first use them. You type a question into a box, press Enter, and a response starts appearing almost immediately.
+You type a question into a chat box, press Enter, and within a fraction of a second words start to appear. It feels as though the model has looked up an answer and is reading it back to you. It hasn't. There is no finished answer anywhere inside the model. The response is generated one token at a time, and each new token is predicted from your prompt plus every token produced so far.
 
-But that simple interaction hides quite a lot of work.
+Quite a lot also happens before that first word shows up. The request is validated, the text is split into tokens, tensors are moved onto the right hardware, and the model reads the whole prompt in one pass. If you've ever wondered why a long prompt makes the first word slower to arrive, or why "tokens per second" and "time to first token" are quoted as separate numbers, the answers are in this pipeline.
 
-An LLM does not retrieve a completed answer from somewhere inside the model. It generates a response one token at a time. Each new token is predicted from the original prompt and all the tokens generated so far.
+In this post I follow one request from the moment it arrives to the moment the last token is streamed back. The [companion repository](https://github.com/alanflood/understanding-llm-inference-part-1) implements every stage in a few hundred lines of Python with FastAPI, PyTorch, Hugging Face Transformers and a small decoder-only model. The goal is not a production inference platform. It is to make the inference path visible.
 
-There is also a lot happening before the first token appears. The request has to be validated, the prompt has to be tokenised, the tensors have to be moved to the execution device, and the model has to process the full prompt.
+## What you'll learn
 
-In this article, I want to follow one request through the main stages of that process:
+We'll follow the request through eight stages:
 
-1. the application receives and validates the request;
-2. the tokenizer converts text into token IDs;
-3. the model processes the complete prompt during **prefill**;
-4. the output logits define scores for the next token;
-5. a decoding strategy selects one token;
-6. the model reuses its **KV cache** during autoregressive decoding;
-7. text fragments are streamed back to the client;
-8. the server records latency and throughput measurements.
+1. The application receives and validates the request.
+2. The tokeniser converts text into token IDs.
+3. The model processes the complete prompt during **prefill**.
+4. The output logits give a score to every possible next token.
+5. A decoding strategy selects one token.
+6. The model reuses its **KV cache** during autoregressive decoding.
+7. Text fragments are streamed back to the client.
+8. The server records latency and throughput measurements.
 
-The companion repository implements these stages with Python, FastAPI, PyTorch, Hugging Face Transformers, and a small decoder-only model. The objective is not to build a production inference platform. It is to make the inference path visible.
+Along the way you'll see why prefill and decode behave so differently on hardware, what time to first token (TTFT) and inter-token latency actually measure, and a few traps that catch people when they stream tokens or benchmark a model.
 
-**GitHub repository:** [INSERT GITHUB REPOSITORY LINK]
-
----
-
-## 1. The request begins outside the model
+## The request begins outside the model
 
 Suppose a user enters:
 
 > Explain why the sky is blue in one sentence.
 
-A client might send the following JSON:
+A client might send this JSON:
 
 ```json
 {
@@ -43,118 +39,104 @@ A client might send the following JSON:
 }
 ```
 
-Before the model is called, the inference service has some application work to do. It may check:
+Before the model sees anything, the inference service has application work to do. It may need to check:
 
-- whether the prompt is present;
-- whether the request fits within the permitted context length;
-- whether generation parameters are valid;
-- whether the caller is authenticated and authorised;
-- whether the service has enough capacity;
-- which model and model version should receive the request;
-- whether a usage or safety policy applies.
+- that a prompt is present
+- that the request fits within the model's context length
+- that the generation parameters are valid
+- that the caller is authenticated and authorised
+- that the service has capacity
+- which model and model version should handle the request
+- whether a usage or safety policy applies
 
-The model itself does none of this. These are responsibilities of the surrounding inference service.
-
-The example API uses Pydantic to validate the request:
+The model does none of this. These are jobs for the service around it. The example API uses Pydantic for the shape of the request:
 
 ```python
 class GenerationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # reject misspelt parameters
+
     prompt: str = Field(min_length=1, max_length=4000)
     max_new_tokens: int = Field(default=64, ge=1, le=256)
-    temperature: float = Field(default=0.8, ge=0, le=2)
-    top_k: int = Field(default=40, ge=0, le=500)
+    temperature: float = Field(default=0.8, ge=0, le=2)  # 0 = greedy
+    top_k: int = Field(default=40, ge=0, le=500)  # 0 = no top-k filter
     seed: int = Field(default=7, ge=0)
 ```
 
-A production platform would usually place other components in front of the model worker: an API gateway, authentication, rate limiting, admission control, routing, and scheduling. This distinction is important:
+`extra="forbid"` is a small thing that saves real debugging time: a client that sends `"temprature": 0.5` gets a 422 error instead of silently running at the default temperature.
 
-> The language model is one component inside an inference system. It is not the whole system.
+Some checks can't be done by Pydantic alone, because they're measured in tokens rather than characters. The model used here, `distilgpt2`, can attend over at most 1,024 positions, and that budget has to hold the prompt *and* everything generated. So the server tokenises the prompt and rejects the request up front if it won't fit:
 
----
+```python
+def check_prompt(runtime, prompt, config):
+    if not prompt.strip():
+        raise ValueError("Prompt must not be empty")
+    prompt_tokens = len(runtime.tokenizer(prompt)["input_ids"])
+    if prompt_tokens + config.max_new_tokens > runtime.max_context:
+        raise ValueError("... exceeds the model's context window of 1024 tokens")
+    return prompt_tokens
+```
 
-## 2. Text becomes tokens
+Without that check, a long prompt doesn't fail politely. It fails deep inside the model with an `IndexError` when generation runs past the last position embedding, and the client gets an HTTP 500 halfway through a response.
 
-Neural networks operate on numbers rather than strings. The first model-specific transformation is therefore tokenisation.
+A production platform puts more in front of the model worker: an API gateway, authentication, rate limiting, admission control, routing and scheduling. The language model is one component inside an inference system, not the whole system.
+
+## Text becomes tokens
+
+Neural networks work with numbers, not strings, so the first model-specific step is tokenisation:
 
 ```python
 encoded = tokenizer(prompt, return_tensors="pt")
 input_ids = encoded["input_ids"]
 ```
 
-The result might look something like this:
+Here's what `distilgpt2`'s tokeniser actually does with our prompt. The companion script prints each token ID alongside the text it stands for:
 
 ```text
-"Explain why the sky is blue in one sentence."
-                         ↓
-[18438, 1521, 262, 6766, 318, 4171, 287, 530, 6827, 13]
+Prompt tokens:
+    0: id=18438  text='Expl'
+    1: id=391    text='ain'
+    2: id=1521   text=' why'
+    3: id=262    text=' the'
+    4: id=6766   text=' sky'
+    5: id=318    text=' is'
+    6: id=4171   text=' blue'
+    7: id=287    text=' in'
+    8: id=530    text=' one'
+    9: id=6827   text=' sentence'
+   10: id=13     text='.'
 ```
 
-Those token IDs are only illustrative. The exact sequence depends on the tokenizer and its vocabulary.
+A few things stand out. "Explain" is split into two pieces, `Expl` and `ain`, because the capitalised word isn't common enough to earn a single entry in the vocabulary. Most words carry their leading space with them (`' sky'`, not `'sky'`). The full stop is a token of its own. Nine words and a full stop become eleven tokens.
 
-A token is not necessarily a word. It may be:
+In general a token might be:
 
-- a complete common word;
-- part of a longer word;
-- punctuation;
-- whitespace combined with text;
-- a byte-level fragment;
-- a special control symbol.
+- a complete common word
+- part of a longer word
+- punctuation
+- whitespace combined with text
+- a byte-level fragment of a character
+- a special control symbol, such as end-of-sequence
 
-Each token ID indexes a learned embedding vector. For a prompt containing `n` tokens and a model hidden width of `d`, the initial representation can be thought of as a matrix:
+Those byte-level fragments matter more than they look, and we'll come back to them when we stream the output.
+
+Each token ID indexes a learned embedding vector. For a prompt of $n$ tokens and a model with hidden width $d$, the initial representation is a matrix
 
 $$
 X \in \mathbb{R}^{n \times d}
 $$
 
-Each row corresponds to one token position. The model also receives positional information, allowing it to distinguish sequences containing the same tokens in a different order.
+with one row per token position. The model also receives positional information, so that it can tell apart sequences that contain the same tokens in a different order. The key point is that the model sees a sequence of vocabulary IDs, not the sentence as you and I read it.
 
-The companion script prints the token IDs and their decoded fragments:
+## Tensors and weights must be on the same device
 
-```python
-encoded = runtime.tokenizer(args.prompt, return_tensors="pt")
-ids = encoded["input_ids"][0].tolist()
-
-for index, token_id in enumerate(ids):
-    piece = runtime.tokenizer.decode(
-        [token_id],
-        clean_up_tokenization_spaces=False,
-    )
-    print(index, token_id, repr(piece))
-```
-
-Run it with:
-
-```bash
-python scripts/inspect_prompt.py \
-  --prompt "Explain why the sky is blue in one sentence."
-```
-
-The output makes one important point clear: the model sees a sequence of vocabulary IDs, not the original sentence in the way a human sees it.
-
----
-
-## 3. Tensors and weights must be placed on an execution device
-
-The tokenizer returns tensors. Those tensors must be placed on the same execution device as the model:
+The tokeniser returns tensors, and they have to live on the same device as the model:
 
 ```python
 input_ids = encoded["input_ids"].to(device)
 attention_mask = encoded["attention_mask"].to(device)
 ```
 
-The device might be:
-
-- a CPU;
-- an Apple GPU through MPS;
-- one CUDA GPU;
-- several GPUs using model parallelism;
-- another accelerator.
-
-The model weights must also be resident on, or accessible to, the execution device. This is why memory is one of the central constraints in inference engineering. Model weights are only part of the footprint. The system may also need memory for temporary activations, runtime workspaces, the KV cache, and many concurrent requests.
-
-Data type matters. A parameter represented with 32 bits occupies twice the storage of one represented with 16 bits. Quantised formats may reduce memory and bandwidth further, although they create accuracy, kernel-support, and hardware trade-offs.
-
-The example selects a device automatically:
+The device might be a CPU, an Apple GPU through MPS, a CUDA GPU, several GPUs using model parallelism, or another accelerator. The example picks one automatically:
 
 ```python
 if torch.cuda.is_available():
@@ -165,17 +147,17 @@ else:
     device = "cpu"
 ```
 
-That convenience should not be confused with a controlled benchmark. CPU, MPS, and CUDA results are not directly comparable without controlling hardware, model, software versions, warm-up, and measurement method.
+The model weights must be resident on, or reachable from, that device too. This is why memory is one of the central constraints in inference engineering. Weights are only part of the footprint: the system also needs room for temporary activations, runtime workspaces, the KV cache, and many requests at once.
 
----
+Data type matters as well. A parameter stored in 32 bits takes twice the memory of one stored in 16 bits, which is why the example loads the model in `float16` on CUDA. Quantised formats go further still, trading some accuracy and kernel support for less memory and bandwidth.
 
-## 4. Prefill processes the complete prompt
+Automatic device selection is a convenience, not a controlled benchmark. CPU, MPS and CUDA timings aren't directly comparable unless you control the hardware, model, software versions, warm-up and measurement method.
 
-The first major model operation is usually called **prefill** or **prompt processing**.
+## Prefill processes the complete prompt
 
-During prefill, the decoder-only transformer processes all prompt tokens. Causal masking prevents a position from attending to future positions, but the prompt positions can still be processed in parallel within the forward pass.
+The first big model operation is usually called **prefill**, or prompt processing. The decoder-only transformer processes every prompt token in a single forward pass. Causal masking stops each position from attending to later positions, but all the prompt positions can still be computed in parallel.
 
-The companion code performs one model call for the complete prompt:
+The companion code makes exactly one model call for the whole prompt:
 
 ```python
 with torch.inference_mode():
@@ -184,241 +166,166 @@ with torch.inference_mode():
         attention_mask=attention_mask,
         use_cache=True,
     )
+
+logits = output.logits[:, -1, :]
+kv_cache = output.cache
 ```
 
-Two outputs matter here:
-
-```python
-logits = output.logits
-past_key_values = output.past_key_values
-```
+Two outputs matter here.
 
 ### Logits
 
-For every sequence position, the model produces one raw score for each token in its vocabulary. These scores are called **logits**.
-
-For a batch size `B`, sequence length `N`, and vocabulary size `V`, the shape is broadly:
+For every position in the sequence, the model produces one raw score for each token in its vocabulary. These scores are the **logits**. With batch size $B$, sequence length $N$ and vocabulary size $V$ the logits tensor has shape
 
 $$
 [B, N, V]
 $$
 
-To choose the token immediately after the prompt, only the final position is required:
-
-```python
-next_token_logits = output.logits[:, -1, :]
-```
+For `distilgpt2`, $V$ is 50,257. To choose the token straight after the prompt, we only need the final position, which is what `output.logits[:, -1, :]` selects.
 
 ### The KV cache
 
-Every self-attention layer derives key and value representations from the sequence. During autoregressive generation, earlier tokens do not change. Recomputing their keys and values for every newly generated token would repeat a large amount of work.
+Every self-attention layer computes a key and a value vector for each position in the sequence. During generation, the earlier tokens never change, so recomputing their keys and values every time a new token is added would repeat a lot of work. With `use_cache=True` the model hands those tensors back to us in `output.cache`. (Older versions of Transformers called this `past_key_values`. Recent versions name it `cache` and are phasing the old name out.)
 
-With caching enabled, the model returns those earlier key and value tensors:
+The cache speeds up decoding, but it costs memory. Its size grows with sequence length and also depends on the number of layers, the attention-head configuration, the batch size and the cache data type. In short, prefill reads the prompt once and builds attention state that every later step can reuse.
 
-```python
-past_key_values = output.past_key_values
-```
+## The model produces scores, not an answer
 
-The cache accelerates decoding, but it consumes memory. Its size grows with sequence length and depends on model architecture, layer count, attention-head configuration, batch size, and cache data type.
-
-For now, the essential idea is:
-
-> Prefill reads the prompt once and creates reusable attention state for subsequent token generation.
-
----
-
-## 5. The model produces scores, not a finished answer
-
-The final-position logits do not constitute a word or sentence. A decoding rule must turn them into one token choice.
-
-Softmax converts logits `z` into probabilities:
+The final-position logits are not a word, let alone a sentence. A decoding rule has to turn them into one token choice. Softmax converts logits $z$ into probabilities:
 
 $$
 P(i) = \frac{e^{z_i}}{\sum_j e^{z_j}}
 $$
 
-The server then applies a generation strategy.
+and then the server applies a generation strategy.
 
 ### Greedy decoding
 
-Greedy decoding always selects the largest logit:
+Greedy decoding always takes the largest logit:
 
 ```python
 next_token = torch.argmax(logits, dim=-1, keepdim=True)
 ```
 
-This is deterministic, but repeatedly making the locally most likely choice does not always produce the most natural continuation.
+It's deterministic, but repeatedly making the locally most likely choice doesn't always give the most natural continuation. Small models in particular tend to fall into loops. In the example, a temperature of 0 selects greedy decoding.
 
 ### Temperature
 
-Temperature rescales logits before softmax:
+Temperature rescales the logits before softmax:
 
 ```python
 scaled = logits / temperature
 ```
 
-A lower positive temperature sharpens the distribution. A higher temperature flattens it, giving lower-ranked candidates more probability mass. Temperature changes the sampling distribution; it does not change the model's learned knowledge.
+A temperature below 1 sharpens the distribution towards the top candidates. A temperature above 1 flattens it, giving lower-ranked tokens more probability. Temperature changes how we sample from the model; it doesn't change what the model knows.
 
 ### Top-k sampling
 
-Top-k sampling removes all but the `k` highest-scoring candidates:
+Top-k sampling discards all but the $k$ highest-scoring candidates and samples from what's left:
 
 ```python
 cutoff = torch.topk(scaled, k=k, dim=-1).values[..., -1, None]
 scaled = torch.where(scaled < cutoff, float("-inf"), scaled)
 probabilities = torch.softmax(scaled, dim=-1)
-next_token = torch.multinomial(probabilities, num_samples=1)
+next_token = torch.multinomial(probabilities.cpu(), num_samples=1, generator=generator)
 ```
 
-Other strategies include top-p sampling, repetition penalties, stop sequences, constrained decoding, beam search, and speculative decoding.
+Two details in that last line are deliberate. The `generator` is a `torch.Generator` seeded from the request's `seed`, so each request has its own random state. If you seed PyTorch's global generator instead, two requests running at the same time in a server's thread pool interfere with each other and the seed stops meaning anything. Sampling on the CPU means the same seed gives the same tokens whether the model runs on a CPU, an Apple GPU or a CUDA GPU. Moving one row of 50,257 probabilities to the CPU costs next to nothing.
 
-This distinction is important:
+Other strategies include top-p (nucleus) sampling, repetition penalties, stop sequences, constrained decoding, beam search and speculative decoding. The general point is that generation combines model computation with a decoding policy: the same logits can produce quite different text under different sampling settings.
 
-> Generation combines model computation with a decoding policy.
+## The first output token becomes available
 
-The same logits can produce different continuations under different sampling parameters.
+Once a token has been chosen, its ID is turned back into text and sent to the client. At that moment the user sees the first part of the answer. The delay from the request arriving to that first visible output is the **time to first token**, or TTFT. In a real system it can include:
 
----
+- network transit
+- API gateway processing
+- authentication and validation
+- queueing and request scheduling
+- tokenisation
+- host-to-device transfer
+- prefill
+- token selection
+- detokenisation
+- initial streaming overhead
 
-## 6. The first output token becomes available
+The local example measures from the moment the request reaches the generator: validation, tokenisation, device transfer, prefill and sampling the first token. That's useful for learning, but it isn't a production end-to-end TTFT, because it leaves out the network and everything in front of the model.
 
-After selection, the integer ID is converted back into a text fragment:
+TTFT matters because it dominates how responsive a system feels. A model can have excellent steady-state throughput and still feel slow if the user waits several seconds before anything appears.
 
-```python
-token_id = int(next_token.item())
-text = tokenizer.decode(
-    [token_id],
-    clean_up_tokenization_spaces=False,
-)
-```
+## Decode extends the sequence one token at a time
 
-At this point, the server has generated the first visible part of the answer.
-
-The delay between request arrival and first visible output is commonly called **time to first token**, or TTFT. In a real system it can include:
-
-- network transit;
-- API gateway processing;
-- authentication and validation;
-- queueing;
-- request scheduling;
-- tokenisation;
-- host-to-device transfer;
-- prefill;
-- token selection;
-- detokenisation;
-- initial streaming overhead.
-
-The local example measures only part of that journey, mainly prefill and first-token sampling. It is useful for learning, but it is not a production end-to-end TTFT measurement.
-
-TTFT matters because it strongly influences perceived responsiveness. A model may have high steady-state token throughput but still feel slow if the user waits several seconds before anything appears.
-
----
-
-## 7. Decode extends the sequence one token at a time
-
-After the first token, generation enters the **decode** phase.
-
-The newly selected token is passed back to the model together with the KV cache:
+After the first token, generation moves into the **decode** phase. The newly chosen token goes back into the model together with the KV cache:
 
 ```python
+attention_mask = torch.cat([attention_mask, attention_mask.new_ones((1, 1))], dim=-1)
 with torch.inference_mode():
     output = model(
         input_ids=next_token,
-        past_key_values=past_key_values,
+        attention_mask=attention_mask,
+        cache=kv_cache,
         use_cache=True,
     )
+kv_cache = output.cache
+logits = output.logits[:, -1, :]
 ```
 
-The full prompt is not passed again. The model receives:
-
-- the new token;
-- cached keys and values representing the preceding sequence.
-
-It returns:
-
-- logits for the following token;
-- an updated cache that includes the new sequence position.
+The prompt isn't passed again. The model receives only the new token and the cached keys and values for everything before it, and it returns logits for the following token plus a cache that now includes the new position. The attention mask grows by one each step so that it always covers the full sequence.
 
 The server repeats this loop:
 
 ```text
 select token
     ↓
-stream token text
+stream its text
     ↓
-run model for that token with the KV cache
+run the model on that token with the KV cache
     ↓
-receive the next logits and updated cache
+receive the next logits and the updated cache
     ↓
 select another token
-    ↓
-repeat
 ```
 
-This is autoregressive generation. Every token becomes part of the context used to predict the next one.
+This is autoregressive generation: every token becomes part of the context for predicting the next one. Generation stops when a condition is met, such as:
 
-Generation stops when a condition is met, such as:
+- the model emits its end-of-sequence token
+- the maximum output length is reached
+- a stop sequence is matched
+- the client cancels
+- a time or resource limit is exceeded
+- a policy component interrupts generation
 
-- the model emits an end-of-sequence token;
-- the maximum output length is reached;
-- a stop sequence is matched;
-- the client cancels;
-- a time or resource limit is exceeded;
-- another policy component interrupts generation.
+Two small details in the companion code are easy to get wrong here. The end-of-sequence token is a stop signal, not content, so it's never streamed to the client. And when the token limit is reached, the loop stops *before* running another forward pass, because that pass would compute logits for a token nobody will ever sample.
 
----
+How do we know the cache gives the right answer, not just a fast one? The repository's tests run greedy decoding twice, once with the KV cache and once by recomputing the whole sequence from scratch at every step, and check that the two produce identical tokens.
 
-## 8. Prefill and decode create different systems problems
+## Prefill and decode are different systems problems
 
-Prefill and decode use the same model, but their workloads differ.
+Prefill and decode use the same model, but their workloads are very different.
 
-### Prefill
+**Prefill** processes many prompt tokens together. It exposes lots of parallel computation and is often compute-bound. Longer prompts mean more prefill work and usually a longer TTFT.
 
-Prefill processes many prompt tokens together. It exposes parallel computation and is often comparatively compute-intensive. Increasing prompt length normally increases prefill work and can increase TTFT.
+**Decode** advances each sequence by one token per step. Every step reads all of the model's weights and the growing KV cache in order to do a small amount of new arithmetic. At small batch sizes the hardware sits mostly idle, waiting on memory rather than computation.
 
-### Decode
-
-Decode generally advances an active sequence by one token per iteration. It repeatedly accesses model weights and KV-cache state for a small amount of new work. At low batch sizes, hardware may be poorly utilised and performance may be constrained by memory movement.
-
-This difference explains why a production inference server does not simply call `model.generate()` independently for every user and hope for efficient hardware use. A server schedules work across requests, combines compatible operations, and manages cache memory.
-
-A useful mental model is:
+That difference is why a production inference server doesn't just call `model.generate()` separately for each user and hope for the best. It schedules work across requests, batches compatible operations together and manages cache memory carefully. A useful mental model:
 
 ```text
 Prefill: process the prompt and create reusable state.
 Decode: extend the sequence one token at a time using that state.
 ```
 
-Later topics such as continuous batching, PagedAttention, chunked prefill, and speculative decoding are easier to understand once this boundary is clear.
+Later topics such as continuous batching, PagedAttention, chunked prefill and speculative decoding are much easier to follow once this boundary is clear.
 
----
+## Tokens are streamed before the response is complete
 
-## 9. Tokens are streamed before the response is complete
-
-The service does not need to wait for the entire continuation. It can transmit each decoded fragment as it becomes available.
-
-The example uses Server-Sent Events:
+The service doesn't need to wait for the whole continuation. It can send each text fragment as soon as it exists. The example uses Server-Sent Events (SSE):
 
 ```python
 def sse(event: str, data: dict[str, object]) -> str:
-    return (
-        f"event: {event}\n"
-        f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
-    )
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 ```
 
-Each token becomes an event:
-
-```python
-yield sse("token", {
-    "token_id": token.token_id,
-    "text": token.text,
-    "position": token.position,
-    "elapsed_ms": round(token.elapsed_ms, 3),
-})
-```
-
-FastAPI keeps the HTTP response open:
+Each token becomes an event, and FastAPI keeps the HTTP response open while they're produced:
 
 ```python
 return StreamingResponse(
@@ -428,97 +335,60 @@ return StreamingResponse(
 )
 ```
 
-The client prints fragments immediately:
+On the other end, the client prints each fragment the moment it arrives:
 
 ```python
 if event == "token":
     print(data["text"], end="", flush=True)
 ```
 
-Streaming improves perceived responsiveness because reading can begin before generation finishes. It also introduces engineering issues:
+### Tokens are not characters
 
-- tokens need not align with words;
-- Unicode boundaries need care;
-- proxies may buffer small writes;
-- clients may disconnect;
-- cancellation should propagate to the worker;
-- moderation may need to operate incrementally;
-- slow clients must not consume unbounded server resources.
+Here's a trap that the tokeniser output above hinted at. `distilgpt2` uses a byte-level tokeniser, so a single character can be split across several tokens. The emoji 😀 is four bytes in UTF-8, and the tokeniser spreads it over two tokens. Decode either of those tokens on its own and you get `'�'`, the Unicode replacement character. Stream token by token naively and your users see garbage wherever an emoji or an unusual accented character appears.
 
-The project demonstrates the transport mechanism without attempting to solve all of these production concerns.
-
----
-
-## 10. What should an inference system measure?
-
-Total response time alone does not explain system behaviour.
-
-### Prompt tokens
-
-Input length influences prefill work and cache allocation.
-
-### Generated tokens
-
-Output length determines the number of decode iterations.
-
-### Time to first token
-
-TTFT captures the delay before output begins.
-
-### Inter-token latency
-
-Inter-token latency measures the delay between subsequent output tokens. It influences how smoothly text appears.
-
-### Tokens per second
-
-Output throughput can be expressed as tokens per second. The scope must be stated: per request, per model replica, per accelerator, or across the service.
-
-In this project, `decode_tokens_per_second` is an estimate of steady-state decode throughput. It is calculated from the later decode steps rather than from the complete end-to-end response time.
-
-### Queueing time
-
-Queueing separates demand and scheduler behaviour from model execution.
-
-### Resource and scheduler metrics
-
-Production systems may monitor active requests, batch composition, KV-cache occupancy, GPU memory, GPU utilisation, request cancellation, and scheduler state.
-
-The companion code returns a small metrics object:
-
-```json
-{
-  "prompt_tokens": 11,
-  "generated_tokens": 40,
-  "prefill_ms": 84.231,
-  "time_to_first_token_ms": 85.104,
-  "mean_inter_token_latency_ms": 31.772,
-  "decode_tokens_per_second": 31.107
-}
-```
-
-Those numbers are illustrative. Results depend on hardware, model, prompt, output length, software versions, operating system, background load, and generation settings.
-
-The benchmark script performs a warm-up before recording repeated runs:
+The fix is incremental detokenisation. Rather than decoding each token on its own, decode the whole sequence so far, send only the new text, and hold back any incomplete character at the end until the next token completes it:
 
 ```python
-generate(runtime, prompt, config)  # warm-up
-results = [
-    generate(runtime, prompt, config).metrics
-    for _ in range(runs)
-]
+class IncrementalDecoder:
+    def __init__(self, tokenizer):
+        self._tokenizer, self._ids, self._emitted = tokenizer, [], ""
+
+    def push(self, token_id: int) -> str:
+        self._ids.append(token_id)
+        text = self._tokenizer.decode(self._ids, clean_up_tokenization_spaces=False)
+        if text.endswith("�") or not text.startswith(self._emitted):
+            return ""  # wait for the rest of the character
+        fragment = text[len(self._emitted):]
+        self._emitted = text
+        return fragment
 ```
 
-Warm-up reduces the chance that one-time effects such as model loading, memory allocation, kernel initialisation, or file caching dominate the measurement.
+Some token events therefore carry an empty string, and the next one carries the complete character. Production serving engines do the same thing, with more care over performance.
 
----
+Streaming raises other engineering questions too, which the example deliberately leaves alone:
 
-## 11. Running the example
+- proxies may buffer small writes
+- clients may disconnect, and cancellation should reach the worker
+- moderation may have to work on partial text
+- slow clients mustn't be able to tie up server resources indefinitely
 
-The code is available here:
+## What should an inference system measure?
 
-**GitHub repository:** [INSERT GITHUB REPOSITORY LINK]
+Total response time on its own doesn't explain how a system behaves. These are the measurements that do.
 
-Create and activate a virtual environment:
+- **Prompt tokens** drive prefill work and cache allocation.
+- **Generated tokens** set the number of decode iterations.
+- **Time to first token** is the wait before output begins.
+- **Inter-token latency** is the gap between consecutive output tokens, which decides how smoothly text appears. With $n$ generated tokens there are $n - 1$ gaps.
+- **Tokens per second** is output throughput. Always say what it's measured over: one request, one model replica, one accelerator, or the whole service. In this project `decode_tokens_per_second` measures steady-state decode for a single request: the tokens after the first, divided by the time spent producing them.
+- **Queueing time** separates demand and scheduler behaviour from model execution.
+- **Resource and scheduler metrics** cover what production systems also watch: active requests, batch composition, KV-cache occupancy, GPU memory and utilisation, cancellations and scheduler state.
+
+One subtlety when timing GPU code: CUDA and MPS calls return before the work has finished. Unless you synchronise the device before reading the clock, you measure how long it took to *queue* the work, not to do it. The example calls `torch.cuda.synchronize()` (or `torch.mps.synchronize()`) around every timed region.
+
+## Worked example: one request, end to end
+
+Time to run it. Clone the [repository](https://github.com/alanflood/understanding-llm-inference-part-1), then create and activate a virtual environment:
 
 ```bash
 python -m venv .venv
@@ -530,19 +400,39 @@ source .venv/bin/activate
 .venv\Scripts\Activate.ps1
 ```
 
-Install the repository:
+Install the package with its development extras:
 
 ```bash
 python -m pip install --upgrade pip
 pip install -e ".[dev]"
 ```
 
-Inspect tokenisation and generation:
+The default model is `distilgpt2`. It's small enough to run comfortably on a laptop CPU, but it's a 2019-era base model, not an instruction-tuned assistant, so don't expect it to actually explain why the sky is blue. The quality of the answer isn't the point. The point is to watch the inference path. The first run downloads about 350 MB of weights from the Hugging Face Hub.
+
+### Inspecting one prompt
 
 ```bash
 python scripts/inspect_prompt.py \
   --prompt "Explain why the sky is blue in one sentence."
 ```
+
+This prints the token table from earlier, then generates 40 tokens and reports the metrics. On my machine, a laptop with a 12-thread Intel CPU and no GPU, the output ended like this:
+
+```text
+Metrics:
+  prompt_tokens: 11
+  generated_tokens: 40
+  stop_reason: max_new_tokens
+  tokenize_ms: 0.129
+  prefill_ms: 41.31
+  time_to_first_token_ms: 68.777
+  mean_inter_token_latency_ms: 24.98
+  decode_tokens_per_second: 40.031
+```
+
+Tokenisation is effectively free at well under a millisecond. Prefill over all 11 prompt tokens took about 41 ms, and each later token about 25 ms, so the model produces roughly 40 tokens per second. As for the "answer", distilgpt2 wandered off into a made-up dialogue about the earth and the moon, which is exactly what a small base model does with a question.
+
+### Streaming over HTTP
 
 Start the server:
 
@@ -550,14 +440,46 @@ Start the server:
 uvicorn llm_request_journey.api:app --reload
 ```
 
-Call the streaming endpoint from another terminal:
+The model loads once, at start-up, so the first user doesn't pay for it. From a second terminal you can run the client script, or look at the raw event stream with `curl`. Here's a three-token request:
 
 ```bash
-python scripts/client.py \
-  --prompt "Explain what an inference server does."
+curl -N -X POST localhost:8000/generate/stream \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Explain what an inference server does.", "max_new_tokens": 3}'
 ```
 
-Run the small latency experiment:
+```text
+event: metadata
+data: {"model": "distilgpt2", "device": "cpu"}
+
+event: token
+data: {"token_id": 198, "text": "\n", "position": 0, "elapsed_ms": 39.294}
+
+event: token
+data: {"token_id": 198, "text": "\n", "position": 1, "elapsed_ms": 64.237}
+
+event: token
+data: {"token_id": 198, "text": "\n", "position": 2, "elapsed_ms": 88.072}
+
+event: metrics
+data: {"prompt_tokens": 8, "generated_tokens": 3, "stop_reason": "max_new_tokens", "tokenize_ms": 0.259, "prefill_ms": 35.915, "time_to_first_token_ms": 39.256, "mean_inter_token_latency_ms": 23.725, "decode_tokens_per_second": 42.149}
+
+event: done
+data: {"status": "complete"}
+```
+
+You can read the whole journey off this stream. The first token was ready 39 ms after the request reached the generator, and almost all of that was the 36 ms prefill. After that, tokens arrived about every 24 ms, the decode rhythm. (All three happen to be newline characters, token 198. Base models often open a continuation with a line break.)
+
+Now try a prompt that's too long, roughly 790 tokens with `max_new_tokens` set to 256:
+
+```text
+HTTP 400
+{"detail": "Prompt (791 tokens) plus max_new_tokens (256) exceeds the model's context window of 1024 tokens"}
+```
+
+That's a clean rejection before any work is done, rather than a crash halfway through the stream.
+
+### A small benchmark
 
 ```bash
 python scripts/benchmark.py \
@@ -565,109 +487,56 @@ python scripts/benchmark.py \
   --runs 5
 ```
 
-The default model is `distilgpt2`. It is sufficiently small for an educational local example, but it is not an instruction-tuned assistant. The quality of its response is not the point of the exercise. The purpose is to observe the inference path.
-
----
-
-## 12. What this example deliberately leaves out
-
-The code maps the conceptual journey, but a modern serving platform is much more complex. It does not implement:
-
-- continuous batching;
-- paged KV-cache management;
-- prefix caching;
-- multi-GPU execution;
-- tensor or pipeline parallelism;
-- quantisation;
-- load balancing;
-- admission control;
-- priority scheduling;
-- speculative decoding;
-- autoscaling;
-- distributed tracing;
-- production authentication;
-- safety classifiers;
-- robust cancellation;
-- structured-output constraints.
-
-It loads one model into one Python process. That is useful for learning because the control flow remains visible.
-
-Optimised serving engines add specialised schedulers, cache managers, kernels, and distributed-execution features because independently processing each request wastes expensive accelerator capacity and handles memory inefficiently.
-
----
-
-## 13. The complete request journey
-
-The full path can now be summarised:
+The benchmark uses greedy decoding so that every run does identical work, and it runs once to warm up before timing five runs:
 
 ```text
-User enters a prompt
-        ↓
-Client sends an HTTP request
-        ↓
-Server validates the request
-        ↓
-Tokenizer converts text to token IDs
-        ↓
-Tensors move to the model device
-        ↓
-Prefill processes the complete prompt
-        ↓
-Model returns final-position logits and a KV cache
-        ↓
-Decoding policy selects the first token
-        ↓
-Server decodes and streams the text fragment
-        ↓
-Model processes the new token with the KV cache
-        ↓
-Server repeatedly selects and streams more tokens
-        ↓
-A stopping condition is reached
-        ↓
-Server emits metrics and closes the response
+Model: distilgpt2
+Device: cpu
+Mean prefill ms: 33.142
+Mean TTFT ms: 33.931
+Mean inter-token ms: 23.369
+Mean decode tokens/s: 43.224
 ```
 
-The visible answer is produced by several interacting layers:
+### Interpreting the results
 
-- an application layer;
-- a transport layer;
-- a tokenisation layer;
-- a tensor runtime;
-- a transformer model;
-- a KV cache;
-- a decoding algorithm;
-- a streaming protocol;
-- an observability layer.
+Compare the two TTFT figures. The single cold run from `inspect_prompt.py` took 69 ms to produce its first token. The warmed-up benchmark averaged 34 ms on a similar-length prompt, half as long. The extra time in the cold run is one-off overhead (memory allocation, lazy initialisation inside PyTorch, cold caches), and a measurement that includes it says more about start-up than about steady-state serving. That's why the benchmark warms up first.
 
-Understanding these boundaries is the first step towards understanding inference engineering.
+In the warm runs, TTFT is almost exactly the prefill time. Tokenisation, device transfer and sampling together add less than a millisecond, so on this setup the prompt pass dominates the wait for the first token. Decode is steady at about 23 ms per token, or 43 tokens per second, for a single request on a CPU. On a GPU both numbers would be much smaller, and the gap between prefill (parallel over the prompt) and decode (one token at a time) is where serving systems find most of their optimisations.
 
----
+Your numbers will differ. They depend on the hardware, model, prompt, output length, software versions, operating system, background load and generation settings, so treat mine as an example of the *shape* of the results rather than a benchmark.
 
-## Key takeaways
+## What this example deliberately leaves out
 
-1. A decoder-only LLM generates a continuation incrementally rather than retrieving a stored answer.
-2. Text is converted into model-specific token IDs before it reaches the model.
-3. Prefill processes the prompt and constructs reusable attention state.
-4. The model produces logits; a decoding strategy converts them into a token choice.
-5. Decode extends the sequence one token at a time.
-6. The KV cache avoids recomputing the whole preceding sequence during every decode step.
-7. Streaming exposes output before the complete response is ready.
-8. TTFT, inter-token latency, throughput, token counts, queueing, and memory describe different aspects of performance.
-9. The neural network is only one component in an inference system.
-10. Production serving requires scheduling, batching, cache management, optimised kernels, and distributed-systems engineering.
+The code maps the conceptual journey, but a modern serving platform does far more. The example has no:
 
----
+- continuous batching
+- paged KV-cache management
+- prefix caching
+- multi-GPU execution, tensor or pipeline parallelism
+- quantisation
+- load balancing, admission control or priority scheduling
+- speculative decoding
+- autoscaling
+- distributed tracing
+- production authentication
+- safety classifiers
+- robust cancellation
+- structured-output constraints
 
-## Next: Understanding tokenisation
+It loads one model into one Python process. That's a feature for learning, because the control flow stays visible. Optimised serving engines add specialised schedulers, cache managers, kernels and distributed execution because processing each request on its own wastes expensive accelerator time and uses memory badly.
 
-This article treated tokenisation as one stage in a longer pipeline. The next article can examine:
+## Common pitfalls
 
-- how subword tokenisation works;
-- why token boundaries can be surprising;
-- how vocabulary size affects model behaviour;
-- how Unicode and whitespace are represented;
-- why the same text has different token counts across models;
-- how tokenisation affects context limits, latency, and cost.
+- **Decoding streamed tokens one at a time.** Byte-level tokenisers split characters across tokens, so per-token decoding streams `�` for emoji and many non-English characters. Decode incrementally and hold back incomplete characters.
+- **Validating characters instead of tokens.** A 4,000-character limit says nothing about whether prompt plus output fits in the context window. Count tokens, and include `max_new_tokens` in the budget.
+- **Benchmarking without a warm-up.** The first request in a fresh process can easily take twice as long as later ones. Warm up, then measure several runs.
+- **Timing GPU work without synchronising.** CUDA and MPS calls return before the work finishes. Without `torch.cuda.synchronize()` your timings measure the queue, not the computation.
+- **Seeding the global random generator in a server.** Concurrent requests share it, so a per-request seed stops being reproducible. Give each request its own `torch.Generator`.
+- **Quoting tokens per second without its scope.** Per-request decode speed, per-GPU throughput and service-wide throughput are different numbers. Say which one you mean.
 
----
+## Summary
+
+An LLM doesn't retrieve answers. A decoder-only model generates a continuation one token at a time, and a surprising amount of engineering surrounds that loop. The service validates the request, including a token-level check against the context window. The tokeniser turns text into IDs that rarely line up neatly with words. Prefill reads the whole prompt in one parallel pass and builds a KV cache, so decode only has to push one new token through the model at each step. Logits are only scores: a decoding policy (greedy, temperature, top-k) turns them into choices. Streaming gets text to the user early, provided you detokenise carefully. TTFT, inter-token latency, throughput, token counts, queueing and memory each describe a different part of performance, and the neural network itself is only one component of the system that serves it.
+
+Next in the series: **Understanding tokenisation**, a closer look at how subword tokenisers work, why token boundaries can be surprising, and how tokenisation affects context limits, latency and cost.

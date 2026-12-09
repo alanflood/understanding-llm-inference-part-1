@@ -14,7 +14,9 @@ def main() -> None:
 
     event = "message"
     with httpx.stream("POST", args.url, json={"prompt": args.prompt}, timeout=120.0) as response:
-        response.raise_for_status()
+        if response.is_error:
+            response.read()
+            raise SystemExit(f"HTTP {response.status_code}: {response.text}")
         for line in response.iter_lines():
             if not line:
                 continue

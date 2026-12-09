@@ -3,9 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from threading import Lock
 
-from transformers import AutoModelForCausalLM, AutoTokenizer
-from transformers.modeling_utils import PreTrainedModel
-from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+)
 
 from .config import Settings, load_settings
 
@@ -16,12 +19,18 @@ class ModelRuntime:
     model: PreTrainedModel
     settings: Settings
 
+    @property
+    def max_context(self) -> int:
+        """Longest sequence (prompt + generated tokens) the model can attend over."""
+        return int(self.model.config.max_position_embeddings)
+
 
 _runtime: ModelRuntime | None = None
 _lock = Lock()
 
 
 def get_runtime() -> ModelRuntime:
+    """Load the tokenizer and model once per process and reuse them for every request."""
     global _runtime
     if _runtime is not None:
         return _runtime
@@ -30,12 +39,7 @@ def get_runtime() -> ModelRuntime:
             return _runtime
         settings = load_settings()
         tokenizer = AutoTokenizer.from_pretrained(settings.model_id)
-        if tokenizer.pad_token_id is None:
-            tokenizer.pad_token = tokenizer.eos_token
-        model = AutoModelForCausalLM.from_pretrained(
-            settings.model_id,
-            torch_dtype=settings.dtype,
-        )
+        model = AutoModelForCausalLM.from_pretrained(settings.model_id, dtype=settings.dtype)
         model.to(settings.device)
         model.eval()
         _runtime = ModelRuntime(tokenizer, model, settings)
